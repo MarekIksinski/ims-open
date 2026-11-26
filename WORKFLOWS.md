@@ -296,7 +296,43 @@ mix second-precision (`CURRENT_TIMESTAMP`) and microsecond (Python-inserted)
 strings in one column, and pandas ≥3 raises "unconverted data remains"
 without an explicit format. Regression: `tests/verify_spend_timestamps.py`.
 
-### 2.14 💾 Backup & Restore
+### 2.14 🧮 SQL Assistant (Text-to-SQL)
+Admin-only Text-to-SQL analytics screen (moved from the retired
+the admin app, 2026-11-26; helpers live in
+ims_web_app_admin.py alongside the other AI pipelines).
+
+- **Strict read-only**: dedicated `get_sql_ro_conn()`
+  `sqlite3.connect(f"file:{DB_NAME}?mode=ro", uri=True)` + `PRAGMA query_only=ON`
+  — NEVER the shared RW `conn`. Proven: CREATE/UPDATE raise
+  'attempt to write a readonly database'.
+- **Guardrail `is_safe_select_sql()`**: strips fences/trailing `;`; must start
+  SELECT/WITH; rejects mid-query `;`, forbidden keywords (INSERT/UPDATE/DELETE/
+  DROP/ALTER/CREATE/REPLACE/ATTACH/DETACH/PRAGMA, word-boundary, after comment
+  stripping) and references to `staff_users`/`app_settings`. Note: keywords in
+  string literals (LIKE '%update%') are also rejected — accepted trade-off.
+- **Schema prompt `build_schema_prompt()`** (cached 5 min): DDL of the 11
+  allowed tables + sample distinct values (categories, suppliers, order
+  statuses, waste event types, allergen names). staff_users/app_settings/
+  sqlite_master never enter the prompt.
+- **Business rules in the system prompt**: SQLite dialect; price_history is
+  append-only → scalar-subquery price lookup, never a LEFT JOIN when summing
+  spend; delivered-status filter; COALESCE snapshot names; only
+  `event_type='Stock Failure'` counts as loss; ROUND(...,2); ≤200 rows.
+- **Two-pass pipeline**: Pass 1 `generate_sql` (JSON mode, temp 0) →
+  `run_query_with_retry` executes; on sqlite/pandas DB error ONE repair call
+  (question + failed SQL + exact error + FULL schema context — repairs
+  without schema invent columns) → re-validate → retry; heal note surfaced.
+  Pass 2 `summarize_sql_results` (AI-summary toggle, default ON): 1–3 sentence
+  answer citing exact figures, fed the first 30 rows as CSV (to_markdown
+  needs tabulate — not installed).
+- **UI**: AI-summary toggle, schema explorer, 6 example-question buttons
+  that fill the input (session key `sqlq_text`), generated-SQL expander,
+  dataframe + CSV download, Quick Chart expander (2–50 rows, ≥1 text +
+  ≥1 numeric column; px.bar/px.line with x/y/type pickers, keys
+  `chart_x`/`chart_y`/`chart_kind`). Results persist in
+  `st.session_state["sqlq_result"]`.
+
+### 2.15 💾 Backup & Restore
 **Export**: generates a full SQL dump (`ims_backup_<ts>.sql`) for
 download. **Import (Restore)**: DANGER ZONE — upload a `.sql` dump and
 **EXECUTE RESTORE** wipes current data and replays the backup. The

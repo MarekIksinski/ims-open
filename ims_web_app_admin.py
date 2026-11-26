@@ -10,6 +10,7 @@ import sqlite3
 import json
 import base64
 import re
+import traceback
 import requests
 from datetime import datetime
 import streamlit as st
@@ -752,6 +753,9 @@ with st.sidebar.expander("📈 Reporting & Visualisation", expanded=True):
     if st.button("📊 Spend Analysis", key="nav_spend", use_container_width=True):
         st.session_state.admin_choice = "📊 Spend Analysis"
         st.rerun()
+    if st.button("🧮 SQL Assistant", key="nav_sql_assistant", use_container_width=True):
+        st.session_state.admin_choice = "🧮 SQL Assistant"
+        st.rerun()
 
 with st.sidebar.expander("💾 System Backup", expanded=False):
     if st.button("Backup & Restore", key="nav_backup", use_container_width=True):
@@ -801,6 +805,272 @@ def _allergen_review_bucket(last_reviewed):
         except ValueError:
             continue
     return 'never'  # unparseable -> treat as needing review
+
+
+# =========================================================
+#  🧮 SQL ASSISTANT (Text-to-SQL) helpers
+#  Duplicated from the retired standalone Text-to-SQL app
+#  (same duplication style as the invoice-pipeline helpers).
+#  SECURITY: dedicated STRICT READ-ONLY connection (mode=ro +
+#  PRAGMA query_only) — NEVER the shared RW `conn` — plus the
+#  is_safe_select_sql() guardrail. staff_users / app_settings are
+#  never exposed to the model.
+# =========================================================
+@st.cache_resource
+def get_sql_ro_conn():
+    conn_ro = sqlite3.connect(
+        f"file:{database_utils.DB_NAME}?mode=ro", uri=True, check_same_thread=False
+    )
+    conn_ro.execute("PRAGMA query_only = ON;")
+    return conn_ro
+
+# Tables the assistant may see and query. staff_users / app_settings are
+# deliberately excluded (credentials / AI config must never be exposed).
+SQL_ALLOWED_TABLES = [
+    "items", "orders", "order_items", "item_prices", "price_history",
+    "item_aliases", "allergens", "item_allergens", "item_allergens_may_contain",
+    "waste_log", "skipped_stock_items",
+]
+
+SQL_FORBIDDEN_KEYWORDS = [
+    "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE",
+    "REPLACE", "ATTACH", "DETACH", "PRAGMA",
+]
+SQL_FORBIDDEN_TABLES = ["staff_users", "app_settings"]
+
+
+def is_safe_select_sql(sql: str) -> tuple[bool, str]:
+    """Validate a model-generated query. Returns (ok, reason_if_not)."""
+    if not sql or not sql.strip():
+        return False, "Empty query."
+    cleaned = sql.strip()
+
+    # Strip markdown code fences the model may wrap around the SQL.
+    cleaned = re.sub(r"^```(?:sql)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"```\s*$", "", cleaned).strip()
+
+    # Strip trailing semicolon(s) — a single trailing one is fine.
+    cleaned = cleaned.rstrip(";").rstrip()
+    if not cleaned:
+        return False, "Empty query after cleanup."
+
+    # No multiple statements: reject any ';' left in the middle.
+    if ";" in cleaned:
+        return False, "Multiple statements detected (';' in the middle of the query)."
+
+    # Must start with SELECT or WITH (CTE).
+    if not re.match(r"^\s*(SELECT|WITH)\b", cleaned, flags=re.IGNORECASE):
+        return False, "Query must start with SELECT or WITH."
+
+    # Comment stripping before keyword scan so '-- DROP' in a comment
+    # cannot trip the check, and hidden keywords in comments are removed.
+    no_comments = re.sub(r"--[^\n]*", " ", cleaned)
+    no_comments = re.sub(r"/\*.*?\*/", " ", no_comments, flags=re.DOTALL)
+
+    for kw in SQL_FORBIDDEN_KEYWORDS:
+        if re.search(rf"\b{kw}\b", no_comments, flags=re.IGNORECASE):
+            return False, f"Forbidden keyword: {kw}"
+
+    for tbl in SQL_FORBIDDEN_TABLES:
+        if re.search(rf"\b{tbl}\b", no_comments, flags=re.IGNORECASE):
+            return False, f"Access to table '{tbl}' is not allowed."
+
+    return True, ""
+
+
+SQL_SAMPLE_VALUE_COLUMNS = {
+    "items": ["category", "main_supplier"],
+    "orders": ["status", "supplier_name"],
+    "waste_log": ["event_type", "unit_type"],
+    "allergens": ["name"],
+}
+
+
+@st.cache_data(ttl=300)
+def build_schema_prompt(db_path: str) -> str:
+    """DDL of allowed tables + sample distinct values, for the LLM prompt."""
+    conn_sch = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        cur = conn_sch.cursor()
+        parts = ["# DATABASE SCHEMA (SQLite)"]
+        for tbl in SQL_ALLOWED_TABLES:
+            cur.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+            )
+            row = cur.fetchone()
+            if row and row[0]:
+                parts.append(f"\n{row[0].strip()};")
+
+        parts.append("\n# SAMPLE DISTINCT VALUES (use these EXACT spellings)")
+        for tbl, cols in SQL_SAMPLE_VALUE_COLUMNS.items():
+            for col in cols:
+                try:
+                    cur.execute(
+                        f'SELECT DISTINCT "{col}" FROM "{tbl}" '
+                        f'WHERE "{col}" IS NOT NULL ORDER BY 1 LIMIT 40'
+                    )
+                    vals = [str(r[0]) for r in cur.fetchall()]
+                    if vals:
+                        parts.append(f"{tbl}.{col}: " + ", ".join(vals))
+                except sqlite3.Error:
+                    pass
+        return "\n".join(parts)
+    finally:
+        conn_sch.close()
+
+
+SQL_BUSINESS_RULES = """
+# CRITICAL BUSINESS & SCHEMA RULES
+- SQLite dialect ONLY: strftime('%Y-%m', o.generation_timestamp), COALESCE(...), date('now', '-30 days').
+- Current box/unit price is item_prices (net_price, vat_rate). vat_rate is a percentage number (e.g. 20.0).
+- Historical delivery prices are in price_history (append-only log). NEVER LEFT JOIN price_history
+  when summing order spend — the log multiplies rows. Look up the line price via scalar subquery:
+    COALESCE(
+      (SELECT ph.net_price FROM price_history ph
+       WHERE ph.item_id = oi.item_id AND ph.source_order_id = o.order_id
+       ORDER BY ph.history_id DESC LIMIT 1),
+      ip.net_price, 0)
+- Line spend on delivered orders (o.status IN ('Delivered','Partially Delivered')) is
+  COALESCE(oi.received_quantity, 0) * <unit price subquery above>.
+- Deleted items: order_items and waste_log keep an item_name snapshot column.
+  Always display names as COALESCE(i.name, oi.item_name, '(deleted item)')
+  (or COALESCE(i.name, w.item_name, '(deleted item)') for waste_log).
+- Waste losses: only rows with w.event_type = 'Stock Failure' are stock losses
+  (ignore legacy '2Good2Go' rows).
+- Round monetary values: ROUND(..., 2). Give result columns clear, readable aliases.
+- Return AT MOST 200 rows; ORDER BY something sensible.
+- Query only these tables: items, orders, order_items, item_prices, price_history,
+  item_aliases, allergens, item_allergens, item_allergens_may_contain, waste_log, skipped_stock_items.
+"""
+
+SQL_SYSTEM_PROMPT_TMPL = (
+    "You are a precise SQLite analyst for a small deli/pantry inventory system.\n\n"
+    "{schema}\n\n{rules}\n"
+    "Respond ONLY with a JSON object:\n"
+    '{{"explanation": "<one short sentence on how the query answers the question>", '
+    '"sql": "<the SQLite SELECT query>"}}'
+)
+
+
+def _ollama_json(prompt: str, system: str, ro_conn) -> tuple[dict | None, str | None]:
+    """Call Ollama /api/generate in JSON mode. Returns (data, error_msg)."""
+    ai = database_utils.get_ai_settings(ro_conn)
+    payload = {
+        "model": ai["model"],
+        "prompt": prompt,
+        "system": system,
+        "stream": False,
+        "format": "json",
+        "options": {"temperature": 0.0, "num_ctx": ai["num_ctx"]},
+    }
+    try:
+        resp = requests.post(
+            f"{ai['base_url']}/api/generate", json=payload, timeout=ai["timeout_s"]
+        )
+        if resp.status_code != 200:
+            err = f"Ollama returned HTTP {resp.status_code}: {resp.text[:200]}"
+            logging.error(err)
+            return None, err
+        result = resp.json()
+        raw = result.get("response", "")
+        if not raw and result.get("error"):
+            return None, str(result["error"])
+        # Defensive JSON extraction in case format=json was ignored.
+        m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        return json.loads(m.group(0) if m else raw), None
+    except requests.exceptions.ConnectionError:
+        return None, f"Cannot reach Ollama at {ai['base_url']} — is it running?"
+    except requests.exceptions.Timeout:
+        return None, f"Ollama timed out after {ai['timeout_s']}s."
+    except (json.JSONDecodeError, ValueError) as e:
+        return None, f"Could not parse AI response as JSON: {e}"
+    except Exception as e:
+        logging.error(traceback.format_exc())
+        return None, f"{type(e).__name__}: {e}"
+
+
+def generate_sql(question: str, schema_context: str, ro_conn) -> tuple[str | None, str, str | None]:
+    """Returns (sql, explanation, error_msg)."""
+    data, err = _ollama_json(
+        prompt=f"Question: {question}\n\nWrite the SQLite query now.",
+        system=SQL_SYSTEM_PROMPT_TMPL.format(schema=schema_context, rules=SQL_BUSINESS_RULES),
+        ro_conn=ro_conn,
+    )
+    if err:
+        return None, "", err
+    sql = (data or {}).get("sql", "")
+    explanation = (data or {}).get("explanation", "")
+    if not sql:
+        return None, "", "The model did not return a SQL query."
+    return sql, explanation, None
+
+
+def run_query_with_retry(question: str, sql: str, schema_context: str, ro_conn):
+    """
+    Validate + execute; on a DB error make ONE repair call to Ollama with the
+    failed SQL + error message, re-validate and retry.
+    Returns (df, final_sql, explanation_note, error_msg).
+    """
+    ok, reason = is_safe_select_sql(sql)
+    if not ok:
+        return None, sql, "", f"Query rejected by safety guardrail: {reason}"
+    try:
+        return pd.read_sql_query(sql, ro_conn), sql, "", None
+    except (sqlite3.Error, pd.errors.DatabaseError) as e:
+        first_err = str(e)
+        logging.warning(f"SQL failed, attempting one self-heal repair: {first_err}")
+
+    repair_prompt = (
+        f"The following SQLite query failed.\n\n"
+        f"Original question: {question}\n\n"
+        f"Failed SQL:\n{sql}\n\n"
+        f"SQLite error: {first_err}\n\n"
+        f"Return the CORRECTED query as JSON: "
+        f'{{"explanation": "...", "sql": "SELECT ..."}}'
+    )
+    data, err = _ollama_json(
+        prompt=repair_prompt,
+        system=SQL_SYSTEM_PROMPT_TMPL.format(schema=schema_context, rules=SQL_BUSINESS_RULES),
+        ro_conn=ro_conn,
+    )
+    if err:
+        return None, sql, "", f"Query failed: {first_err} (repair call also failed: {err})"
+    fixed_sql = (data or {}).get("sql", "")
+    if not fixed_sql:
+        return None, sql, "", f"Query failed: {first_err} (model returned no repair)"
+
+    ok, reason = is_safe_select_sql(fixed_sql)
+    if not ok:
+        return None, fixed_sql, "", (
+            f"Query failed: {first_err}. The repaired query was rejected "
+            f"by safety guardrail: {reason}"
+        )
+    try:
+        df = pd.read_sql_query(fixed_sql, ro_conn)
+        note = (data or {}).get("explanation", "") or "Self-healed after an error."
+        return df, fixed_sql, f"⚠️ Self-heal retry used (original failed: {first_err}). {note}", None
+    except (sqlite3.Error, pd.errors.DatabaseError) as e:
+        return None, fixed_sql, "", f"Query failed: {first_err}. Repaired query also failed: {e}"
+
+
+def summarize_sql_results(question: str, sql: str, df: pd.DataFrame, ro_conn) -> tuple[str | None, str | None]:
+    """Pass 2: short natural-language answer citing exact numbers."""
+    head = df.head(30).to_csv(index=False)  # CSV avoids the tabulate dependency
+    prompt = (
+        f"Question: {question}\n\nSQL used:\n{sql}\n\n"
+        f"Result (first {min(30, len(df))} rows):\n{head}\n\n"
+        f"Answer the question in 1-3 concise sentences, citing the exact "
+        f"numbers and £ amounts from the result. No preamble."
+    )
+    data, err = _ollama_json(
+        prompt=prompt,
+        system="You are a concise data analyst. Reply ONLY with JSON: "
+               '{"answer": "<1-3 sentence answer>"}',
+        ro_conn=ro_conn,
+    )
+    if err:
+        return None, err
+    return (data or {}).get("answer", ""), None
 
 
 # --- VIEW SECTIONS ---
@@ -2129,6 +2399,122 @@ elif choice == "📊 Spend Analysis":
                     use_container_width=True,
                     hide_index=True
                 )
+
+elif choice == "🧮 SQL Assistant":
+    st.header("🧮 Text-to-SQL Analytics")
+    st.caption(
+        "Plain English in, safe read-only SQLite out. Runs on a dedicated "
+        "read-only DB connection (mode=ro, PRAGMA query_only) — it can never "
+        "modify data. staff_users and app_settings are never exposed."
+    )
+
+    try:
+        sql_ro_conn = get_sql_ro_conn()
+    except sqlite3.Error as e:
+        st.error(f"Cannot open the inventory database read-only: {e}")
+        st.stop()
+        sql_ro_conn = None  # unreachable (st.stop raises), satisfies type checkers
+    if sql_ro_conn is None:
+        st.stop()
+
+    _ai_cfg = database_utils.get_ai_settings(sql_ro_conn)
+    want_sql_summary = st.toggle("💬 AI Summary of Results", value=True, key="sqlq_want_summary")
+    with st.expander("📚 Database Schema Explorer"):
+        st.code(build_schema_prompt(database_utils.DB_NAME), language="sql")
+
+    st.subheader("💡 Example Questions")
+    _SQL_EXAMPLES = [
+        "What are the top 10 items we spent the most money on?",
+        "How much did we spend with each supplier per month?",
+        "Which items have had the biggest price increases in price_history?",
+        "Show all items currently below their desired stock level grouped by main supplier.",
+        "Which items contain Wheat or Gluten?",
+        "What is our total stock failure loss by item?",
+    ]
+    _ex_cols = st.columns(2)
+    for i, q in enumerate(_SQL_EXAMPLES):
+        if _ex_cols[i % 2].button(q, key=f"sql_ex_{i}", width="stretch"):
+            st.session_state["sqlq_text"] = q
+            st.rerun()
+
+    question = st.text_input(
+        "Ask a question about the inventory, orders, spending, prices, allergens or waste:",
+        key="sqlq_text",
+        placeholder="e.g. What are the top 10 items we spent the most money on?",
+    )
+    ask_clicked = st.button("🚀 Ask Database", type="primary", disabled=not question.strip())
+
+    if ask_clicked and question.strip():
+        with st.spinner("Pass 1 — writing the SQL query..."):
+            sql, explanation, err = generate_sql(
+                question, build_schema_prompt(database_utils.DB_NAME), sql_ro_conn)
+        if err:
+            st.error(f"SQL generation failed: {err}")
+        else:
+            with st.spinner("Running the query..."):
+                df, final_sql, heal_note, err = run_query_with_retry(
+                    question, sql, build_schema_prompt(database_utils.DB_NAME), sql_ro_conn)
+            if err:
+                st.error(err)
+            else:
+                st.session_state["sqlq_result"] = {
+                    "question": question,
+                    "sql": final_sql,
+                    "explanation": explanation,
+                    "heal_note": heal_note,
+                    "df": df,
+                }
+
+    result = st.session_state.get("sqlq_result")
+    if result:
+        df = result["df"]
+
+        # --- AI plain-English summary (Pass 2) at the top ---
+        if want_sql_summary and not df.empty:
+            with st.spinner("Pass 2 — summarising results..."):
+                answer, s_err = summarize_sql_results(
+                    result["question"], result["sql"], df, sql_ro_conn)
+            if s_err:
+                st.warning(f"AI summary unavailable: {s_err}")
+            elif answer:
+                st.info(f"💬 {answer}")
+        elif result.get("explanation"):
+            st.info(f"💬 {result['explanation']}")
+
+        if result.get("heal_note"):
+            st.warning(result["heal_note"])
+
+        with st.expander("🔍 View Generated SQL"):
+            st.code(result["sql"], language="sql")
+
+        st.success(f"{len(df)} row(s) returned.")
+        st.dataframe(df, width="stretch", hide_index=True)
+        st.download_button(
+            "📥 Download CSV",
+            data=database_utils.sanitize_df_for_csv(df.copy()).to_csv(index=False).encode("utf-8"),
+            file_name="sql_assistant_result.csv",
+            mime="text/csv",
+        )
+
+        # --- Quick auto-chart ---
+        def _offer_chart(d: pd.DataFrame) -> bool:
+            return 2 <= len(d) <= 50 and any(
+                not pd.api.types.is_numeric_dtype(d[c]) for c in d.columns
+            ) and any(pd.api.types.is_numeric_dtype(d[c]) for c in d.columns)
+
+        if _offer_chart(df):
+            with st.expander("📊 Quick Chart", expanded=True):
+                text_cols = [c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c])]
+                num_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
+                cx1, cx2, cx3 = st.columns(3)
+                xcol = cx1.selectbox("X axis:", [str(c) for c in text_cols], key="chart_x")
+                ycol = cx2.selectbox("Y axis:", [str(c) for c in num_cols], key="chart_y")
+                kind = cx3.radio("Type:", ["bar", "line"], horizontal=True, key="chart_kind")
+                plot_df = df.copy()
+                plot_df.columns = [str(c) for c in plot_df.columns]
+                fig = (px.line if kind == "line" else px.bar)(plot_df, x=xcol, y=ycol)
+                fig.update_layout(height=420, xaxis_title=None)
+                st.plotly_chart(fig, width="stretch")
 
 elif choice == "🧠 AI Settings":
     st.header("🧠 AI Settings (Ollama)")
